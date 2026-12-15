@@ -1,0 +1,27 @@
+[package]
+name = "vmfs6"
+version = "0.1.0"
+edition = "2024"
+description = "Read-only VMFS6 datastore reader with raw/qcow2 disk image extraction"
+license = "GPL-2.0-or-later"
+readme = "README.md"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vmfs6"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+fuser = "0.20"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
