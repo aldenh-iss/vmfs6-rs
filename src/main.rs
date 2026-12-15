@@ -90,6 +90,11 @@ enum Cmd {
         /// Extract PATH as-is even if it is a VMDK descriptor.
         #[arg(long)]
         no_follow_descriptor: bool,
+        /// Extract even if the descriptor claims more sectors than the flat
+        /// file holds, writing the missing part as zeros (the disk is
+        /// truncated or damaged; without this flag extraction refuses).
+        #[arg(long)]
+        allow_short_extents: bool,
         /// Overwrite the output file if it exists.
         #[arg(long)]
         force: bool,
@@ -206,6 +211,7 @@ fn run(cli: Cli) -> Result<()> {
             format,
             cluster_size,
             no_follow_descriptor,
+            allow_short_extents,
             force,
             quiet,
         } => {
@@ -224,6 +230,28 @@ fn run(cli: Cli) -> Result<()> {
             };
             let src = DiskSource::open(&fs, &path, !no_follow_descriptor)?;
             let progress = !quiet && io::stderr().is_terminal();
+            // Data-loss warnings are printed even with --quiet.
+            for o in src.oversized_files() {
+                eprintln!(
+                    "warning: {} is {} larger than the descriptor uses; the last {} of it \
+                     (from offset {}) is not part of the disk and will not be extracted",
+                    o.path,
+                    human(o.unused()),
+                    human(o.unused()),
+                    o.used
+                );
+            }
+            if allow_short_extents {
+                for s in src.short_segments() {
+                    eprintln!(
+                        "warning: {} is {} short of what the descriptor claims; \
+                         the last {} of it will be written as zeros",
+                        s.path,
+                        human(s.missing()),
+                        human(s.missing())
+                    );
+                }
+            }
             if !quiet {
                 if let Some(d) = &src.descriptor {
                     eprintln!("{d}: VMDK descriptor, extracting:");
@@ -248,6 +276,7 @@ fn run(cli: Cli) -> Result<()> {
                 cluster_bits: cluster_size.trailing_zeros(),
                 progress,
                 overwrite: force,
+                allow_short_extents,
             };
             let stats = export::export(&fs, &src, &output, &opts)?;
             if !quiet {
@@ -257,6 +286,12 @@ fn run(cli: Cli) -> Result<()> {
                     human(stats.data_read),
                     human(stats.holes),
                     human(stats.output_size)
+                );
+            }
+            if src.missing() > 0 {
+                eprintln!(
+                    "warning: {} of the disk was zero-filled because the flat file is too short",
+                    human(src.missing())
                 );
             }
             Ok(())

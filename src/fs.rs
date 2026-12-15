@@ -70,6 +70,29 @@ pub struct ResourceFile {
     pub inode: Inode,
 }
 
+impl ResourceFile {
+    /// Size of one item (inode, pointer block or sub-block) in bytes.
+    ///
+    /// The value comes straight from the on-disk header, so it is checked
+    /// here, once, before anything divides by it or allocates it.
+    pub fn item_size(&self) -> Result<u64> {
+        let size = self.header.data_size;
+        if size == 0 || size > MAX_ITEM_SIZE {
+            return Err(corrupt!("{}: unreasonable item size {size}", self.name));
+        }
+        Ok(u64::from(size))
+    }
+
+    /// Number of block pointers in one pointer block of this file.
+    fn pointers_per_block(&self) -> Result<u64> {
+        let per = self.item_size()? / 8;
+        if per == 0 {
+            return Err(corrupt!("{}: pointer blocks hold no pointers", self.name));
+        }
+        Ok(per)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Res {
     Sbc,
@@ -239,10 +262,7 @@ impl Filesystem {
             return Ok(b.clone());
         }
         let rf = self.res(r)?;
-        let size = rf.header.data_size;
-        if size == 0 || size > MAX_ITEM_SIZE {
-            return Err(corrupt!("{}: unreasonable item size {size}", rf.name));
-        }
+        let size = rf.item_size()?;
         let pos = rf.header.item_pos(entry, item)?;
         let mut buf = vec![0u8; size as usize];
         let n = self.read_at(&rf.inode, pos, &mut buf)?;
@@ -319,15 +339,11 @@ impl Filesystem {
                 Ok((Self::direct(inode, idx)?, end(idx + 1)))
             }
             Addressing::Pointer | Addressing::Pointer2 => {
-                let (r, per) = match inode.addressing()? {
-                    Addressing::Pointer => {
-                        (Res::Sbc, self.res(Res::Sbc)?.header.data_size as u64 / 8)
-                    }
-                    _ => (Res::Pb2, self.res(Res::Pb2)?.header.data_size as u64 / 8),
+                let r = match inode.addressing()? {
+                    Addressing::Pointer => Res::Sbc,
+                    _ => Res::Pb2,
                 };
-                if per == 0 {
-                    return Err(corrupt!("pointer blocks have size 0"));
-                }
+                let per = self.res(r)?.pointers_per_block()?;
                 let (pbi, sub) = (idx / per, idx % per);
                 let pb = Self::direct(inode, pbi)?;
                 if pb.is_null() {
@@ -340,11 +356,8 @@ impl Filesystem {
                 Ok((Self::pointer(&buf, sub)?, end(idx + 1)))
             }
             Addressing::DoublePointer => {
-                let per = self.res(Res::Sbc)?.header.data_size as u64 / 8;
-                if per == 0 {
-                    return Err(corrupt!("pointer blocks have size 0"));
-                }
-                let per2 = per * per;
+                let per = self.res(Res::Sbc)?.pointers_per_block()?;
+                let per2 = per * per; // per <= 2^21: cannot overflow
                 let (pri, rem) = (idx / per2, idx % per2);
                 let (sec, sub) = (rem / per, rem % per);
                 let p = Self::direct(inode, pri)?;
@@ -422,7 +435,7 @@ impl Filesystem {
                     return Err(corrupt!("sub-block nesting too deep"));
                 }
                 let rf = self.res(Res::Sbc)?;
-                let sbs = u64::from(rf.header.data_size);
+                let sbs = rf.item_size()?;
                 let off = pos % sbs;
                 let rpos = rf.header.item_pos(b.sb_entry(), b.sb_item())? + off;
                 let len = (sbs - off).min(in_block).min(file_left);

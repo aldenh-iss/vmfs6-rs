@@ -28,6 +28,17 @@ pub struct Segment {
     pub len: u64,
 }
 
+impl Segment {
+    /// Bytes at the end of this segment that the VMFS file does not hold,
+    /// because the descriptor claims more sectors than the flat file has.
+    pub fn missing(&self) -> u64 {
+        self.file_offset
+            .saturating_add(self.len)
+            .saturating_sub(self.inode.size)
+            .min(self.len)
+    }
+}
+
 /// A virtual disk: one or more segments laid end to end.
 #[derive(Debug, Clone)]
 pub struct DiskSource {
@@ -35,6 +46,55 @@ pub struct DiskSource {
     pub size: u64,
     /// Set when the input was a descriptor that was followed.
     pub descriptor: Option<String>,
+}
+
+impl DiskSource {
+    /// Segments whose flat file is shorter than the descriptor says.
+    pub fn short_segments(&self) -> impl Iterator<Item = &Segment> {
+        self.segments.iter().filter(|s| s.missing() > 0)
+    }
+
+    /// Total bytes the descriptor claims that no flat file holds. Exporting
+    /// with [`ExportOptions::allow_short_extents`] writes these as zeros.
+    pub fn missing(&self) -> u64 {
+        self.segments.iter().map(Segment::missing).sum()
+    }
+
+    /// Flat files holding data past the last byte any extent of the
+    /// descriptor uses. That data is not part of the exported disk; it may
+    /// mean the descriptor was truncated or edited.
+    pub fn oversized_files(&self) -> Vec<Oversized> {
+        let mut out: Vec<Oversized> = Vec::new();
+        for s in &self.segments {
+            let end = s.file_offset.saturating_add(s.len);
+            match out.iter_mut().find(|o| o.path == s.path) {
+                Some(o) => o.used = o.used.max(end),
+                None => out.push(Oversized {
+                    path: s.path.clone(),
+                    used: end,
+                    file_size: s.inode.size,
+                }),
+            }
+        }
+        out.retain(|o| o.file_size > o.used);
+        out
+    }
+}
+
+/// A flat file larger than the part of it the descriptor uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Oversized {
+    pub path: String,
+    /// End of the furthest extent that uses this file.
+    pub used: u64,
+    pub file_size: u64,
+}
+
+impl Oversized {
+    /// Bytes of the file that the export leaves out.
+    pub fn unused(&self) -> u64 {
+        self.file_size - self.used
+    }
 }
 
 fn join_vmfs(dir: &str, name: &str) -> String {
@@ -133,6 +193,10 @@ pub struct ExportOptions {
     pub cluster_bits: u32,
     pub progress: bool,
     pub overwrite: bool,
+    /// Export even if a descriptor claims more sectors than its flat file
+    /// holds, writing the missing part as zeros. Off by default: such a
+    /// disk is truncated or damaged, and the result would be missing data.
+    pub allow_short_extents: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -170,7 +234,8 @@ fn produce(fs: &Filesystem, src: &DiskSource, send: &mut dyn FnMut(Piece) -> boo
         while pos < seg.len {
             let fpos = seg.file_offset + pos;
             if fpos >= seg.inode.size {
-                // Descriptor claims more than the flat file holds: zeros.
+                // Descriptor claims more than the flat file holds; export()
+                // only gets here with allow_short_extents set: zeros.
                 flush!();
                 if !send(Piece::Hole(virt, seg.len - pos)) {
                     return Ok(());
@@ -328,6 +393,28 @@ pub fn export(
         return Err(Error::Invalid(
             "refusing to write a disk image to a terminal".into(),
         ));
+    }
+    if !opts.allow_short_extents && src.missing() > 0 {
+        let what = src.descriptor.as_deref().unwrap_or("disk");
+        let list: Vec<String> = src
+            .short_segments()
+            .map(|s| {
+                format!(
+                    "  {}: descriptor needs {} bytes from offset {}, file has {} ({} missing)",
+                    s.path,
+                    s.len,
+                    s.file_offset,
+                    s.inode.size,
+                    human(s.missing())
+                )
+            })
+            .collect();
+        return Err(Error::Corrupt(format!(
+            "{what}: the descriptor claims more data than its flat extent file(s) hold; \
+             the disk is truncated or damaged:\n{}\n\
+             Use --allow-short-extents to extract anyway with the missing part written as zeros.",
+            list.join("\n")
+        )));
     }
     if !to_stdout && out.exists() && !opts.overwrite {
         return Err(Error::Invalid(format!(
