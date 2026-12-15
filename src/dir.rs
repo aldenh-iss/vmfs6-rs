@@ -1,5 +1,5 @@
 //! VMFS6 directories and path resolution.
-
+//! This is a very important part of the filesystem, and it is also a very confusing part of the filesystem. The directory format is very strange, and the path resolution is even stranger. But this is where the magic happens, and this is where the fun begins.
 use std::collections::VecDeque;
 
 use crate::block::BlockId;
@@ -143,3 +143,4 @@ impl Filesystem {
         Ok(cur)
     }
 }
+//what do you think everything is going to be sarcastic?

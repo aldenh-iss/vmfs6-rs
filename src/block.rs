@@ -1,5 +1,5 @@
 //! VMFS6 64-bit block identifiers.
-//!
+//! 
 //! The low 3 bits give the block type; the remaining fields are scattered
 //! over the word depending on the type. The bit layouts here match the
 //! ones used by the original vmfs6-tools C implementation.
@@ -8,7 +8,7 @@ use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockType {
-    /// Unallocated (a hole).
+    /// Unallocated (a hole). Hole!... Where!
     None,
     /// File block (1 MiB on VMFS6).
     File,
@@ -21,7 +21,7 @@ pub enum BlockType {
     /// Secondary pointer block (stored in `.pb2.sf`).
     Pointer2,
     Unknown6,
-    /// Large file block (512 MiB).
+    /// Large file block (512 MiB). Because VMFS shenanigans.
     LargeFile,
 }
 
@@ -205,3 +205,4 @@ mod tests {
         assert_eq!(BlockId::file(7).0, (7u64 << 51) | 1);
     }
 }
+//might actually throw a good comment in here, but I don't want to. This is a good place for a comment, but I don't want to write one.

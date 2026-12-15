@@ -1,5 +1,5 @@
 //! Little-endian field accessors.
-//!
+//! VERY IMPORTANT: These functions panic if the offset is out of range.
 //! These are only used with constant offsets into buffers whose size is fixed
 //! by this crate (for example a 0x2000-byte inode), so an out-of-range offset
 //! is a programming error. Offsets derived from on-disk data must use
@@ -33,7 +33,7 @@ pub(crate) fn cstr(b: &[u8]) -> String {
     String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
-/// Format a UUID the way VMware does (`xxxxxxxx-xxxxxxxx-xxxx-xxxxxxxxxxxx`).
+/// Format a UUID the way VMware does (`xxxxxxxx-xxxxxxxx-xxxx-xxxxxxxxxxxx`). WOOOOO VMFS SHENANIGANS. The first three groups are little-endian words, the last two are big-endian bytes.
 pub fn format_uuid(u: &[u8; 16]) -> String {
     let h =
         |r: std::ops::Range<usize>| -> String { u[r].iter().map(|b| format!("{b:02x}")).collect() };

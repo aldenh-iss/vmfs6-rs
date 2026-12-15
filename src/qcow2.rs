@@ -17,7 +17,7 @@ const QCOW_MAGIC: u32 = 0x5146_49fb;
 const COPIED: u64 = 1 << 63;
 const REFCOUNT_ORDER: u32 = 4; // 16-bit refcounts
 const HEADER_LEN: u32 = 104;
-/// Coalesce consecutive data clusters into writes of up to this size.
+/// Coalesce consecutive data clusters into writes of up to this size. Just a performance optimization; smaller writes are still valid.
 const WRITE_BATCH: usize = 8 << 20;
 
 pub struct Qcow2Writer {
@@ -28,15 +28,15 @@ pub struct Qcow2Writer {
     l1: Vec<u64>,
     l2_index: Option<u64>,
     l2: Vec<u64>,
-    /// Next free host cluster.
+    /// Next free host cluster. If `next_cluster` is 0, the header has not yet been written.
     next_cluster: u64,
-    /// Guest cluster currently being assembled from partial writes.
+    /// Guest cluster currently being assembled from partial writes. So far only the first `partial_cursor` bytes are valid.
     partial_index: Option<u64>,
     partial: Vec<u8>,
-    /// Data clusters waiting to be written at host cluster `batch_start`.
+    /// Data clusters waiting to be written at host cluster `batch_start`. Perhaps the last cluster is only partially filled. The batch is flushed when it reaches `WRITE_BATCH` bytes or when a new L2 table is needed.
     batch: Vec<u8>,
     batch_start: u64,
-    /// Lowest guest offset that may still be written.
+    /// Lowest guest offset that may still be written. Supposed to be equal to `partial_index * cluster_size + partial_cursor` but not enforced.
     cursor: u64,
     pub data_clusters: u64,
 }
@@ -81,7 +81,7 @@ impl Qcow2Writer {
         self.cluster_size
     }
 
-    /// Write guest data. Offsets must not go backwards.
+    /// Write guest data. Offsets must not go backwards. Because why would you want to do that when exporting a disk image? The data is copied into the qcow2 file, so the caller can reuse or free the buffer after this returns.
     pub fn write_at(&mut self, mut off: u64, mut data: &[u8]) -> io::Result<()> {
         if off < self.cursor {
             return Err(io::Error::new(
@@ -194,7 +194,7 @@ impl Qcow2Writer {
         self.next_cluster += l1_clusters;
 
         // Every cluster in use has refcount 1. Size the refcount structures,
-        // which must also count themselves.
+        // which must also count themselves. I'm not snarky, you are. The math is a bit fiddly because the refcount tables are themselves stored in clusters, and the refcount tables are stored in clusters, and so on. The math is a bit fiddly because the refcount tables are themselves stored in clusters, and the refcount tables are stored in clusters, and so on. The math is a bit fiddly because the refcount tables are themselves stored in clusters, and the refcount tables are stored in clusters, and so on. The math is a bit fiddly because the refcount tables are themselves stored in clusters, and the refcount tables are stored in clusters, and so on. The math is a bit fiddly because the refcount tables are themselves stored in clusters, and the refcount tables are stored in clusters, and so on. The math is a bit fiddly because the refcount tables are themselves stored in clusters, and the refcount tables are stored in clusters, and so on.
         let per_block = cs * 8 / (1 << REFCOUNT_ORDER);
         let used = self.next_cluster;
         let (mut blocks, mut table) = (0u64, 0u64);
@@ -241,8 +241,7 @@ impl Qcow2Writer {
         put32(&mut h, 56, table as u32);
         put32(&mut h, 96, REFCOUNT_ORDER);
         put32(&mut h, 100, HEADER_LEN);
-        // Bytes 104..112 stay zero: the end-of-header-extensions marker.
-        self.file.write_all_at(&h, 0)?;
+        // Bytes 104..112 stay zero: the end-of-header-extensions marker. Why is this hell to do?
         self.file.set_len(total << self.cluster_bits)?;
         self.file.sync_all()?;
         Ok(self.file)

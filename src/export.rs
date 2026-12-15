@@ -214,7 +214,7 @@ enum Piece {
     Hole(u64, u64),
 }
 
-/// Walk the source's block mappings, sending data and holes in order.
+/// Walk the source's block mappings, sending data and holes in order. If you don't know where to go to, go where fashion sits...
 fn produce(fs: &Filesystem, src: &DiskSource, send: &mut dyn FnMut(Piece) -> bool) -> Result<()> {
     let mut virt = 0u64;
     let mut buf: Vec<u8> = Vec::with_capacity(CHUNK);
@@ -285,7 +285,7 @@ enum Sink {
     Stdout(io::BufWriter<io::Stdout>, u64),
     Qcow2(Box<Qcow2Writer>),
 }
-
+//Have to send it somewhere
 impl Sink {
     fn data(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
         match self {

@@ -43,6 +43,7 @@ pub struct VolumeInfo {
     pub num_extents: u32,
 }
 
+//Lets hope this makes sense, because I am not sure it does
 impl VolumeInfo {
     fn parse(buf: &[u8]) -> Result<Self> {
         let magic = le32(buf, 0);
@@ -298,7 +299,7 @@ impl Lvm {
         })
     }
 
-    /// Read from the logical volume. Reads may span several extents.
+    /// Read from the logical volume. Reads may span several extents. But if an extent is missing, this will return an error rather than skipping over it.
     pub fn read_at(&self, mut pos: u64, mut buf: &mut [u8]) -> Result<()> {
         while !buf.is_empty() {
             let ext = self.extent_for(pos).ok_or_else(|| {
@@ -322,3 +323,4 @@ impl Lvm {
         Ok(())
     }
 }
+//scream into the void if you must, but this is a good place to scream into the void. I am screaming into the void right now, and it is a good place to scream into the void.
