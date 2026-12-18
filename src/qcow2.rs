@@ -242,6 +242,7 @@ impl Qcow2Writer {
         put32(&mut h, 96, REFCOUNT_ORDER);
         put32(&mut h, 100, HEADER_LEN);
         // Bytes 104..112 stay zero: the end-of-header-extensions marker. Why is this hell to do?
+        self.file.write_all_at(&h, 0)?;
         self.file.set_len(total << self.cluster_bits)?;
         self.file.sync_all()?;
         Ok(self.file)
