@@ -101,7 +101,7 @@ impl VmfsFuse {
         }
         n
     }
-//Ohhhh hope you like this code, because I wrote it in a hurry and it is not very good. But it works, and it is better than nothing.
+    //Ohhhh hope you like this code, because I wrote it in a hurry and it is not very good. But it works, and it is better than nothing.
     fn attr(&self, i: &Inode) -> FileAttr {
         FileAttr {
             ino: to_ino(BlockId(u64::from(i.id))),
@@ -214,7 +214,7 @@ impl fuser::Filesystem for VmfsFuse {
             Err(e) => reply.error(self.report("read", to_id(ino), &e)),
         }
     }
-//I've got spurs that jingle jangle jingle. This block is a bit of my mess, I accept that. But it works, and it is better than what happens at VMware, so I am happy with it.
+    //I've got spurs that jingle jangle jingle. This block is a bit of my mess, I accept that. But it works, and it is better than what happens at VMware, so I am happy with it.
     fn release(
         &self,
         _req: &Request,

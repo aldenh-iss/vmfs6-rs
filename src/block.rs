@@ -1,5 +1,5 @@
 //! VMFS6 64-bit block identifiers.
-//! 
+//!
 //! The low 3 bits give the block type; the remaining fields are scattered
 //! over the word depending on the type. The bit layouts here match the
 //! ones used by the original vmfs6-tools C implementation.
