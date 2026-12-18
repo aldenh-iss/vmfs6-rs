@@ -102,6 +102,7 @@ fn opts(format: Format, cluster_bits: u32) -> ExportOptions {
         cluster_bits,
         progress: false,
         overwrite: false,
+        allow_short_extents: false,
     }
 }
 
