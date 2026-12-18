@@ -85,10 +85,13 @@ jobs:
 
       - name: Build package
         env:
+          TARGET: ${{ matrix.target }}
           # Set these as repository variables to choose the Maintainer field.
           DEBFULLNAME: ${{ vars.DEBFULLNAME || github.repository_owner }}
           DEBEMAIL: ${{ vars.DEBEMAIL || format('{0}@users.noreply.github.com', github.repository_owner) }}
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           bash packaging/build-deb.sh dist
 
