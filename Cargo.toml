@@ -1,15 +1,10 @@
 [package]
 name = "vmfs6"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Read-only VMFS6 datastore reader with raw/qcow2 disk image extraction"
 license = "AGPL-3.0-or-later"
 readme = "README.md"
-repository = "https://github.com/aldenh-iss/vmfs6-rs"
-homepage = "https://github.com/aldenh-iss/vmfs6-rs"
-documentation = "https://docs.rs/vmfs6"
-keywords = ["vmfs", "vmware", "esxi", "vmdk", "qcow2"]
-categories = ["filesystem", "command-line-utilities", "virtualization"]
 
 [lib]
 path = "src/lib.rs"
@@ -25,7 +20,6 @@ fuser = "0.20"
 thiserror = "2"
 
 [dev-dependencies]
-libc = "0.2"
 tempfile = "3"
 
 [profile.release]
