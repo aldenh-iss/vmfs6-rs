@@ -292,6 +292,7 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Start the extraction process for the selected file or disk.
     fn start_extract(&mut self) {
         if self.job.is_some() {
             self.status = "an extraction is already running".into();
