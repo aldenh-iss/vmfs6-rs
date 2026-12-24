@@ -43,6 +43,12 @@ impl Rng {
 /// allocated regions of the sparse image are read.
 fn metadata_pages(path: &PathBuf) -> Vec<u64> {
     use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    }
+    const SEEK_DATA: i32 = 3;
+    const SEEK_HOLE: i32 = 4;
+
     let f = std::fs::File::open(path).unwrap();
     let fd = f.as_raw_fd();
     let len = f.metadata().unwrap().len() as i64;
@@ -52,11 +58,11 @@ fn metadata_pages(path: &PathBuf) -> Vec<u64> {
     while pos < len {
         // SAFETY: lseek on a file descriptor we own; it fails cleanly
         // (ENXIO) when there is no data past `pos`.
-        let data = unsafe { libc::lseek(fd, pos, libc::SEEK_DATA) };
+        let data = unsafe { lseek(fd, pos, SEEK_DATA) };
         if data < 0 {
             break;
         }
-        let hole = unsafe { libc::lseek(fd, data, libc::SEEK_HOLE) };
+        let hole = unsafe { lseek(fd, data, SEEK_HOLE) };
         let hole = if hole < 0 { len } else { hole };
         let mut page = data as u64 & !(PAGE - 1);
         while (page as i64) < hole {
