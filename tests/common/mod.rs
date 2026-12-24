@@ -735,6 +735,27 @@ pub struct Standard {
     pub files: HashMap<&'static str, Expect>,
 }
 
+/// The .vmx of the fixture's /vm1 VM.
+pub const VM1_VMX: &str = r#".encoding = "UTF-8"
+displayName = "vm one"
+memSize = "4096"
+numvcpus = "2"
+firmware = "efi"
+guestOS = "debian12-64"
+scsi0.present = "TRUE"
+scsi0.virtualDev = "pvscsi"
+scsi0:0.present = "TRUE"
+scsi0:0.fileName = "/vmfs/volumes/testds/vm1/vm1.vmdk"
+sata0.present = "TRUE"
+sata0:0.present = "TRUE"
+sata0:0.deviceType = "cdrom-image"
+sata0:0.fileName = "/vmfs/volumes/iso/debian.iso"
+ethernet0.present = "TRUE"
+ethernet0.virtualDev = "vmxnet3"
+ethernet0.addressType = "generated"
+ethernet0.generatedAddress = "00:0c:29:01:02:03"
+"#;
+
 pub const THIN_SIZE: u64 = 3 << 40; // 3 TiB
 pub const PB_SINGLE_SIZE: u64 = 9 << 30;
 
@@ -1066,6 +1087,16 @@ pub fn standard(dir: &Path, part: Partition, segments: &[u64]) -> Standard {
         id: desc_id,
     });
 
+    // The VM's configuration: the disk by its ESXi path on this datastore
+    // ("testds"), plus a CD-ROM that conversion must skip.
+    let vmx_id = fd(&mut img);
+    img.inline_file(vmx_id, 3, VM1_VMX.as_bytes());
+    vm_ents.push(DirEnt {
+        name: "vm1.vmx".into(),
+        ftype: 3,
+        id: vmx_id,
+    });
+
     let snap_id = fd(&mut img);
     let snap = "# Disk DescriptorFile\ncreateType=\"seSparse\"\nparentFileNameHint=\"vm1.vmdk\"\nRW 6442450944 SESPARSE \"vm1-000001-sesparse.vmdk\"\n";
     img.inline_file(snap_id, 3, snap.as_bytes());
@@ -1201,6 +1232,133 @@ pub fn standard(dir: &Path, part: Partition, segments: &[u64]) -> Standard {
         ftype: 4,
         id: link_id,
     });
+
+    // A VM with one disk on another datastore, which cannot be converted.
+    let two_vmx = fd(&mut img);
+    let two_vmx_text = "displayName = \"two\"\nmemSize = \"1024\"\n\
+        sata0.present = \"TRUE\"\nsata0:0.present = \"TRUE\"\nsata0:0.fileName = \"disk2.vmdk\"\n\
+        scsi0.present = \"TRUE\"\nscsi0.virtualDev = \"lsilogic\"\n\
+        scsi0:0.present = \"TRUE\"\nscsi0:0.fileName = \"padded.vmdk\"\n\
+        scsi0:1.present = \"TRUE\"\nscsi0:1.fileName = \"/vmfs/volumes/elsewhere/two/x.vmdk\"\n";
+    img.inline_file(two_vmx, 3, two_vmx_text.as_bytes());
+
+    // VM folders whose descriptors do not name their flat file exactly.
+    // Each folder: (name, [(descriptor, extent it names, NUL padding)],
+    // [(flat file, seed)]).
+    type Desc = (&'static str, &'static str, usize);
+    type OddVm = (
+        &'static str,
+        &'static [Desc],
+        &'static [(&'static str, u64)],
+    );
+    let odd_vms: [OddVm; 4] = [
+        // Renamed VM: descriptor still names the old flat file.
+        (
+            "vm-renamed",
+            &[("renamed.vmdk", "oldname-flat.vmdk", 0)],
+            &[("renamed-flat.vmdk", 501)],
+        ),
+        // Two disks: one named in another letter case, one NUL-padded.
+        (
+            "vm-two",
+            &[
+                ("disk2.vmdk", "Data-Flat.vmdk", 0),
+                ("padded.vmdk", "padded-flat.vmdk", 300),
+            ],
+            &[("data-flat.vmdk", 502), ("padded-flat.vmdk", 503)],
+        ),
+        // Descriptor and flat file with unrelated names; only the size matches.
+        (
+            "vm-orphan",
+            &[("orphan.vmdk", "gone-flat.vmdk", 0)],
+            &[("other-flat.vmdk", 504)],
+        ),
+        // A .vmdk that is not a readable descriptor (empty extent name means
+        // garbage text), next to its flat file.
+        (
+            "vm-bad-desc",
+            &[("bad.vmdk", "", 0)],
+            &[("bad-flat.vmdk", 505)],
+        ),
+    ];
+    for (dir_name, descs, flats) in odd_vms {
+        let dir_id = fd(&mut img);
+        let mut ents = vec![
+            DirEnt {
+                name: ".".into(),
+                ftype: 2,
+                id: dir_id,
+            },
+            DirEnt {
+                name: "..".into(),
+                ftype: 2,
+                id: root,
+            },
+        ];
+        for &(name, seed) in flats {
+            let id = fd(&mut img);
+            let fb = img.alloc_fb();
+            let data = pattern(seed, BS as usize);
+            img.write_fb(fb, 0, &data);
+            img.write_inode(
+                id,
+                &InodeSpec {
+                    ftype: 3,
+                    size: BS,
+                    blk_size: BS,
+                    zla: 1,
+                    blocks: vec![BlockId::file(fb)],
+                    ..Default::default()
+                },
+            );
+            ents.push(DirEnt {
+                name: name.into(),
+                ftype: 3,
+                id,
+            });
+            let path: &'static str = Box::leak(format!("/{dir_name}/{name}").into_boxed_str());
+            files.insert(
+                path,
+                Expect {
+                    size: BS,
+                    chunks: vec![(0, data)],
+                },
+            );
+        }
+        for &(name, extent, pad) in descs {
+            let id = fd(&mut img);
+            let mut text = if extent.is_empty() {
+                b"this is not a disk descriptor\n".to_vec()
+            } else {
+                format!(
+                    "# Disk DescriptorFile\nversion=1\nCID=fffffffe\nparentCID=ffffffff\n\
+                 createType=\"vmfs\"\n\n# Extent description\nRW {} VMFS \"{extent}\"\n",
+                    BS / 512
+                )
+                .into_bytes()
+            };
+            text.resize(text.len() + pad, 0);
+            img.inline_file(id, 3, &text);
+            ents.push(DirEnt {
+                name: name.into(),
+                ftype: 3,
+                id,
+            });
+        }
+        if dir_name == "vm-two" {
+            ents.push(DirEnt {
+                name: "two.vmx".into(),
+                ftype: 3,
+                id: two_vmx,
+            });
+        }
+        img.fb_dir(dir_id, &ents, None);
+        root_ents.push(DirEnt {
+            name: dir_name.into(),
+            ftype: 2,
+            id: dir_id,
+        });
+    }
 
     root_ents.extend(Image::resource_dirents(res_ids));
     img.fb_dir(root, &root_ents, None);

@@ -5,9 +5,11 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 
+use vmfs6::display::{fmt_time, mode_string};
 use vmfs6::export::{self, DiskSource, ExportOptions, Format, human};
 use vmfs6::fs::Run;
 use vmfs6::inode::{FileType, Inode};
+use vmfs6::vmx::{self, ConvertedDisk, ProxmoxTarget, TargetBus, Vmx};
 use vmfs6::{Filesystem, format_uuid};
 
 /// Read-only access to VMware VMFS6 datastores.
@@ -102,6 +104,97 @@ enum Cmd {
         #[arg(short, long)]
         quiet: bool,
     },
+    /// Explore the datastore in a full-screen file browser.
+    ///
+    /// Browse folders, read .vmx files and logs, see which flat file each
+    /// disk uses, and extract files or disks. Press ? inside for the keys.
+    #[cfg(feature = "tui")]
+    Browse {
+        /// Folder (or file) to start at.
+        #[arg(default_value = "/")]
+        path: String,
+    },
+    /// Work with a virtual machine's .vmx: show it, or convert the VM to
+    /// run on Proxmox or plain QEMU.
+    #[command(subcommand)]
+    Vm(VmCmd),
+}
+
+#[derive(Subcommand)]
+enum VmCmd {
+    /// Show a VM's settings and disks, and whether each disk can be
+    /// extracted.
+    Show {
+        /// The .vmx file, or the VM's folder.
+        vmx: String,
+    },
+    /// Extract a VM's disks and write a script that creates the VM.
+    ///
+    /// The script is for you to review and run: `--target proxmox` writes
+    /// `qm` commands for the Proxmox host, `--target qemu` a script that
+    /// starts the VM with qemu-system-x86_64. Nothing is changed on any
+    /// hypervisor by this command.
+    Convert {
+        /// The .vmx file, or the VM's folder.
+        vmx: String,
+        /// Folder for the disk images and the script (created if needed).
+        #[arg(long, value_name = "DIR")]
+        to: PathBuf,
+        #[arg(long, value_enum)]
+        target: VmTarget,
+        /// Proxmox: VM ID to create, or to attach the disks to with --attach.
+        #[arg(long, required_if_eq("target", "proxmox"))]
+        vmid: Option<u32>,
+        /// Proxmox: storage for the imported disks.
+        #[arg(long, default_value = "local-lvm")]
+        storage: String,
+        /// Proxmox: import the disks into the existing VM --vmid (as unused
+        /// disks) instead of creating a VM.
+        #[arg(long)]
+        attach: bool,
+        /// Proxmox: bridge for the network cards.
+        #[arg(long, default_value = "vmbr0")]
+        bridge: String,
+        /// Folder the images will be in on the Proxmox host, if not --to
+        /// (for example when --to is a network share mounted elsewhere).
+        #[arg(long, value_name = "DIR")]
+        host_dir: Option<String>,
+        /// Disk controller for the new VM. `auto` keeps PVSCSI (and NVMe on
+        /// QEMU), which the guest already has drivers for, and uses SATA for
+        /// the rest. The virtio options need virtio drivers in the guest.
+        #[arg(long, value_enum, default_value = "auto")]
+        bus: BusArg,
+        /// Image format.
+        #[arg(short, long, value_enum, default_value = "qcow2")]
+        format: OutFormat,
+        /// Only write the script; the images are already there.
+        #[arg(long)]
+        no_extract: bool,
+        /// Extract disks whose flat file is shorter than the descriptor
+        /// claims, writing the missing part as zeros.
+        #[arg(long)]
+        allow_short_extents: bool,
+        /// Overwrite existing images and script.
+        #[arg(long)]
+        force: bool,
+        /// No progress output.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum VmTarget {
+    Proxmox,
+    Qemu,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BusArg {
+    Auto,
+    Sata,
+    VirtioScsi,
+    VirtioBlk,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -205,6 +298,64 @@ fn run(cli: Cli) -> Result<()> {
             vmfs6::mount::run(fs, &mountpoint, &opts)
                 .with_context(|| format!("FUSE mount on {} failed", mountpoint.display()))
         }
+        #[cfg(feature = "tui")]
+        Cmd::Browse { path } => {
+            if !io::stdout().is_terminal() {
+                bail!("browse needs a terminal");
+            }
+            Ok(vmfs6::tui::run(&fs, &path)?)
+        }
+        Cmd::Vm(VmCmd::Show { vmx }) => vm_show(&fs, &vmx),
+        Cmd::Vm(VmCmd::Convert {
+            vmx,
+            to,
+            target,
+            vmid,
+            storage,
+            attach,
+            bridge,
+            host_dir,
+            bus,
+            format,
+            no_extract,
+            allow_short_extents,
+            force,
+            quiet,
+        }) => {
+            if attach && target != VmTarget::Proxmox {
+                bail!("--attach is for --target proxmox");
+            }
+            let proxmox = vmid.map(|vmid| ProxmoxTarget {
+                vmid,
+                storage,
+                bridge,
+                attach,
+            });
+            let bus = match bus {
+                BusArg::Auto => TargetBus::Auto,
+                BusArg::Sata => TargetBus::Sata,
+                BusArg::VirtioScsi => TargetBus::VirtioScsi,
+                BusArg::VirtioBlk => TargetBus::VirtioBlk,
+            };
+            let format = match format {
+                OutFormat::Raw => Format::Raw,
+                OutFormat::Qcow2 => Format::Qcow2,
+            };
+            vm_convert(
+                &fs,
+                &vmx,
+                &to,
+                target,
+                proxmox,
+                host_dir,
+                bus,
+                format,
+                no_extract,
+                allow_short_extents,
+                force,
+                quiet,
+            )
+        }
         Cmd::Extract {
             path,
             output,
@@ -230,7 +381,10 @@ fn run(cli: Cli) -> Result<()> {
             };
             let src = DiskSource::open(&fs, &path, !no_follow_descriptor)?;
             let progress = !quiet && io::stderr().is_terminal();
-            // Data-loss warnings are printed even with --quiet.
+            // Guesses and data-loss warnings are printed even with --quiet.
+            for n in &src.notes {
+                eprintln!("note: {n}");
+            }
             for o in src.oversized_files() {
                 eprintln!(
                     "warning: {} is {} larger than the descriptor uses; the last {} of it \
@@ -299,6 +453,266 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
+/// Find the .vmx: the path itself, or the only .vmx in a folder.
+fn find_vmx(fs: &Filesystem, path: &str) -> Result<String> {
+    let inode = fs.lookup(path, true)?;
+    if !inode.is_dir() {
+        return Ok(path.to_owned());
+    }
+    let dir = path.trim_end_matches('/');
+    let found: Vec<String> = fs
+        .read_dir(&inode)?
+        .into_iter()
+        .filter(|e| e.name.to_ascii_lowercase().ends_with(".vmx"))
+        .map(|e| format!("{dir}/{}", e.name))
+        .collect();
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => bail!("no .vmx file in {path}"),
+        many => bail!(
+            "several .vmx files in {path}; choose one: {}",
+            many.join(", ")
+        ),
+    }
+}
+
+/// The parsed .vmx and the datastore path of each of its disks (or the
+/// name of the other datastore it is on).
+type VmDisks = Vec<(vmx::VmDisk, std::result::Result<String, String>)>;
+
+fn load_vm(fs: &Filesystem, path: &str) -> Result<(String, vmx::VmConfig, VmDisks)> {
+    let vmx_path = find_vmx(fs, path)?;
+    let inode = fs.lookup(&vmx_path, true)?;
+    if inode.size > 1 << 20 {
+        bail!("{vmx_path} is too large to be a .vmx file");
+    }
+    let text = fs.read_all(&inode, 1 << 20)?;
+    let cfg = Vmx::parse(&String::from_utf8_lossy(&text)).config();
+    let dir = vmx_path.rsplit_once('/').map_or("/", |(d, _)| d);
+    let label = fs.info.label.clone();
+    let uuid = format_uuid(&fs.info.uuid);
+    let disks = cfg
+        .disks
+        .iter()
+        .map(|d| (d.clone(), vmx::disk_path(&d.file, dir, &label, &uuid)))
+        .collect();
+    Ok((vmx_path, cfg, disks))
+}
+
+fn vm_show(fs: &Filesystem, path: &str) -> Result<()> {
+    let (vmx_path, cfg, disks) = load_vm(fs, path)?;
+    println!("{vmx_path}");
+    println!("  Name:     {}", cfg.name);
+    println!(
+        "  Memory:   {}",
+        cfg.memory_mb
+            .map_or("not set".into(), |m| format!("{m} MiB"))
+    );
+    println!(
+        "  CPUs:     {} ({} socket(s) x {} core(s))",
+        cfg.vcpus,
+        cfg.sockets(),
+        cfg.cores_per_socket
+    );
+    println!(
+        "  Firmware: {}{}",
+        if cfg.efi { "UEFI" } else { "BIOS" },
+        if cfg.secure_boot { ", Secure Boot" } else { "" }
+    );
+    println!(
+        "  Guest OS: {} (Proxmox ostype {})",
+        if cfg.guest_os.is_empty() {
+            "unknown"
+        } else {
+            &cfg.guest_os
+        },
+        cfg.proxmox_ostype()
+    );
+    for n in &cfg.nics {
+        println!(
+            "  NIC {}:    {} {}",
+            n.index,
+            n.model,
+            n.mac.as_deref().unwrap_or("(no MAC)")
+        );
+    }
+    if disks.is_empty() {
+        println!("  No disks.");
+    }
+    for (d, p) in &disks {
+        let ctrl = d
+            .controller_model
+            .as_deref()
+            .map(|m| format!(" ({m})"))
+            .unwrap_or_default();
+        print!("  Disk {}{ctrl}: ", d.slot());
+        match p {
+            Err(ds) => println!("{} -- on datastore {ds}, not this one", d.file),
+            Ok(p) => match DiskSource::open(fs, p, true) {
+                Ok(src) => {
+                    println!("{p}, {}", human(src.size));
+                    for n in &src.notes {
+                        println!("      note: {n}");
+                    }
+                }
+                Err(e) => println!("{p} -- cannot extract: {e}"),
+            },
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vm_convert(
+    fs: &Filesystem,
+    path: &str,
+    to: &std::path::Path,
+    target: VmTarget,
+    proxmox: Option<ProxmoxTarget>,
+    host_dir: Option<String>,
+    bus: TargetBus,
+    format: Format,
+    no_extract: bool,
+    allow_short_extents: bool,
+    force: bool,
+    quiet: bool,
+) -> Result<()> {
+    let (vmx_path, cfg, disks) = load_vm(fs, path)?;
+    if disks.is_empty() {
+        bail!("{vmx_path} has no disks");
+    }
+    // Open every disk before extracting any, so problems show up at once.
+    let mut sources = Vec::new();
+    let mut problems = Vec::new();
+    for (d, p) in &disks {
+        match p {
+            Err(ds) => problems.push(format!(
+                "{} ({}) is on datastore {ds}; give that datastore's devices with -d too, \
+                 or convert it separately",
+                d.slot(),
+                d.file
+            )),
+            Ok(p) => match DiskSource::open(fs, p, true) {
+                Ok(src) => {
+                    if src.missing() > 0 && !allow_short_extents {
+                        problems.push(format!(
+                            "{} ({p}): flat file is {} short of the descriptor; \
+                             --allow-short-extents writes the missing part as zeros",
+                            d.slot(),
+                            human(src.missing())
+                        ));
+                    }
+                    sources.push((d.clone(), p.clone(), src));
+                }
+                Err(e) => problems.push(format!("{} ({p}): {e}", d.slot())),
+            },
+        }
+    }
+    if !problems.is_empty() {
+        bail!("cannot convert {vmx_path}:\n  {}", problems.join("\n  "));
+    }
+
+    std::fs::create_dir_all(to).with_context(|| format!("cannot create {}", to.display()))?;
+    let to = to.canonicalize()?;
+    let ext = if format == Format::Raw {
+        "raw"
+    } else {
+        "qcow2"
+    };
+    let mut converted: Vec<ConvertedDisk> = Vec::new();
+    for (d, p, src) in &sources {
+        for n in &src.notes {
+            eprintln!("note: {n}");
+        }
+        let stem = p.rsplit('/').next().unwrap_or(p);
+        let stem = stem.strip_suffix(".vmdk").unwrap_or(stem);
+        let mut image = format!("{stem}.{ext}");
+        let mut k = 1;
+        while converted.iter().any(|c| c.image == image) {
+            image = format!("{stem}_{k}.{ext}");
+            k += 1;
+        }
+        let out = to.join(&image);
+        if no_extract {
+            if !out.exists() {
+                bail!(
+                    "{} is missing (drop --no-extract to create it)",
+                    out.display()
+                );
+            }
+        } else {
+            if !quiet {
+                eprintln!(
+                    "{}: {p} ({}) -> {}",
+                    d.slot(),
+                    human(src.size),
+                    out.display()
+                );
+            }
+            let opts = ExportOptions {
+                format,
+                cluster_bits: 16,
+                progress: !quiet && io::stderr().is_terminal(),
+                overwrite: force,
+                allow_short_extents,
+            };
+            let stats = export::export(fs, src, &out, &opts)?;
+            if !quiet {
+                eprintln!(
+                    "  done: {} allocated data read, output {}",
+                    human(stats.data_read),
+                    human(stats.output_size)
+                );
+            }
+        }
+        converted.push(ConvertedDisk {
+            disk: d.clone(),
+            image,
+            qcow2: format == Format::Qcow2,
+        });
+    }
+
+    let name = cfg.safe_name();
+    let (script_name, script) = match target {
+        VmTarget::Qemu => (
+            format!("start-{name}.sh"),
+            vmx::qemu_script(&cfg, &converted, bus, &vmx_path),
+        ),
+        VmTarget::Proxmox => {
+            let t = proxmox.context("--vmid is needed for --target proxmox")?;
+            let dir = host_dir.unwrap_or_else(|| to.display().to_string());
+            (
+                format!("proxmox-{name}.sh"),
+                vmx::proxmox_script(&cfg, &converted, bus, &t, &dir, &vmx_path),
+            )
+        }
+    };
+    let script_path = to.join(&script_name);
+    if script_path.exists() && !force {
+        bail!(
+            "{} already exists (use --force to overwrite)",
+            script_path.display()
+        );
+    }
+    std::fs::write(&script_path, script)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // Keep the original configuration next to the images for reference.
+    let vmx_copy = to.join(format!("{name}.vmx"));
+    if !vmx_copy.exists() || force {
+        let inode = fs.lookup(&vmx_path, true)?;
+        std::fs::write(&vmx_copy, fs.read_all(&inode, 1 << 20)?)?;
+    }
+    println!("Wrote {}", script_path.display());
+    match target {
+        VmTarget::Qemu => println!("Review it, then run it to start the VM."),
+        VmTarget::Proxmox => println!("Review it, then run it on the Proxmox host as root."),
+    }
+    Ok(())
+}
+
 fn info(fs: &Filesystem) -> Result<()> {
     let lvm = fs.lvm();
     for e in &lvm.extents {
@@ -342,51 +756,6 @@ fn info(fs: &Filesystem) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn type_char(t: FileType) -> char {
-    match t {
-        FileType::Directory => 'd',
-        FileType::Symlink => 'l',
-        FileType::Rdm => 'r',
-        FileType::Meta => 'm',
-        _ => '-',
-    }
-}
-
-fn mode_string(i: &Inode) -> String {
-    let m = i.mode;
-    let mut s = String::new();
-    s.push(type_char(i.file_type));
-    for shift in [6, 3, 0] {
-        let b = (m >> shift) & 7;
-        s.push(if b & 4 != 0 { 'r' } else { '-' });
-        s.push(if b & 2 != 0 { 'w' } else { '-' });
-        s.push(if b & 1 != 0 { 'x' } else { '-' });
-    }
-    s
-}
-
-/// Format a Unix timestamp as UTC `YYYY-MM-DD HH:MM:SS`.
-fn fmt_time(t: u32) -> String {
-    let t = i64::from(t);
-    let (days, secs) = (t.div_euclid(86400), t.rem_euclid(86400));
-    // Civil-from-days (Howard Hinnant).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
-        secs / 3600,
-        secs / 60 % 60,
-        secs % 60
-    )
 }
 
 fn ls(fs: &Filesystem, path: &str, long: bool, all: bool, recursive: bool) -> Result<()> {

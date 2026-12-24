@@ -47,6 +47,9 @@ repository root; if it is a subfolder, move the file to the repository's
 
 ## Usage
 
+For a step-by-step guide (finding the datastore, moving a VM to KVM,
+troubleshooting), see [docs/USAGE.md](docs/USAGE.md).
+
 Every command takes the datastore with `-d`. That can be a VMFS partition
 (`/dev/sdb1`), a whole disk or disk image with an MBR or GPT partition table
 (`/dev/sdb`, `disk.img`), or an image of the partition. For datastores that
@@ -60,6 +63,10 @@ vmfs6 -d /dev/sdb stat /myvm/myvm-flat.vmdk
 vmfs6 -d /dev/sdb cat /myvm/myvm.vmx    # file contents to stdout
 vmfs6 -d /dev/sdb map /myvm/myvm-flat.vmdk   # on-disk layout (holes / volume offsets)
 vmfs6 -d /dev/sdb mount /mnt/datastore  # read-only FUSE mount (see below)
+vmfs6 -d /dev/sdb browse                # full-screen file explorer (? for keys)
+vmfs6 -d /dev/sdb vm show /myvm         # a VM's settings and disks, from its .vmx
+vmfs6 -d /dev/sdb vm convert /myvm --target proxmox --vmid 120 --to DIR
+                                        # extract the disks + write a qm script
 ```
 
 ### Mounting

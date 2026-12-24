@@ -1,6 +1,6 @@
 [package]
 name = "vmfs6"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Read-only VMFS6 datastore reader with raw/qcow2 disk image extraction"
 license = "AGPL-3.0-or-later"
@@ -17,6 +17,9 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 fuser = "0.20"
+# Free space of local filesystems, for the explorer's extract dialog.
+nix = { version = "0.32", default-features = false, features = ["fs"], optional = true }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"], optional = true }
 thiserror = "2"
 
 [dev-dependencies]
@@ -26,3 +29,8 @@ tempfile = "3"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[features]
+default = ["tui"]
+# The `browse` file explorer. Disable with --no-default-features.
+tui = ["dep:ratatui", "dep:nix"]

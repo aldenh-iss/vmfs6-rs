@@ -209,7 +209,10 @@ fn refuses_snapshots_rdm_and_overwrite() {
     assert!(err.to_string().contains("snapshot"), "{err}");
     let err = DiskSource::open(&fs, "/rdm.vmdk", true).unwrap_err();
     assert!(err.to_string().contains("raw device mapping"), "{err}");
-    assert!(DiskSource::open(&fs, "/vm1", true).is_err());
+    // Folders: only with descriptor following, and only if they hold a disk.
+    assert!(DiskSource::open(&fs, "/vm1", false).is_err());
+    let err = DiskSource::open(&fs, "/many", true).unwrap_err();
+    assert!(err.to_string().contains("no virtual disks"), "{err}");
 
     // The descriptor itself can still be extracted verbatim.
     let src = DiskSource::open(&fs, "/vm1/vm1.vmdk", false).unwrap();
@@ -220,4 +223,98 @@ fn refuses_snapshots_rdm_and_overwrite() {
     let src = DiskSource::open(&fs, "/inline.txt", true).unwrap();
     assert!(export(&fs, &src, &out, &opts(Format::Qcow2, 16)).is_err());
     assert_eq!(std::fs::read(&out).unwrap(), b"keep me");
+}
+
+/// Descriptors that do not name their flat file exactly still find it,
+/// and say how they did.
+#[test]
+fn descriptor_extent_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let std = standard(dir.path(), Partition::Raw, &[10]);
+    let fs = Filesystem::open(&std.image.paths, false).unwrap();
+    let cases = [
+        // (input, flat file it must resolve to, words the note must contain)
+        (
+            "/vm-renamed/renamed.vmdk",
+            "/vm-renamed/renamed-flat.vmdk",
+            Some("flat file of this descriptor"),
+        ),
+        (
+            "/vm-two/disk2.vmdk",
+            "/vm-two/data-flat.vmdk",
+            Some("different case"),
+        ),
+        ("/vm-two/padded.vmdk", "/vm-two/padded-flat.vmdk", None),
+        (
+            "/vm-orphan/orphan.vmdk",
+            "/vm-orphan/other-flat.vmdk",
+            Some("right size"),
+        ),
+        // A folder with one disk extracts that disk.
+        (
+            "/vm-renamed",
+            "/vm-renamed/renamed-flat.vmdk",
+            Some("is a folder"),
+        ),
+        ("/vm1/", "/vm1/vm1-flat.vmdk", Some("is a folder")),
+    ];
+    for (input, flat, note) in cases {
+        let src = DiskSource::open(&fs, input, true).unwrap_or_else(|e| panic!("{input}: {e}"));
+        assert!(src.descriptor.is_some(), "{input}: descriptor not followed");
+        assert_eq!(src.segments.len(), 1, "{input}");
+        assert_eq!(src.segments[0].path, flat, "{input}");
+        match note {
+            Some(words) => assert!(
+                src.notes.iter().any(|n| n.contains(words)),
+                "{input}: notes {:?} lack {words:?}",
+                src.notes
+            ),
+            None => assert!(src.notes.is_empty(), "{input}: {:?}", src.notes),
+        }
+    }
+
+    // A flat file given directly goes through its descriptor.
+    let src = DiskSource::open(&fs, "/vm1/vm1-flat.vmdk", true).unwrap();
+    assert_eq!(src.descriptor.as_deref(), Some("/vm1/vm1.vmdk"));
+    assert_eq!(src.segments[0].path, "/vm1/vm1-flat.vmdk");
+    assert!(
+        src.notes[0].contains("using that descriptor"),
+        "{:?}",
+        src.notes
+    );
+    // ...but not with --no-follow-descriptor, and not when no descriptor uses it.
+    let src = DiskSource::open(&fs, "/vm1/vm1-flat.vmdk", false).unwrap();
+    assert!(src.descriptor.is_none() && src.notes.is_empty());
+    let src = DiskSource::open(&fs, "/vm-orphan/other-flat.vmdk", true).unwrap();
+    assert!(src.descriptor.is_none() && src.notes.is_empty());
+
+    // A .vmdk that is not a descriptor: its flat file is extracted instead.
+    let src = DiskSource::open(&fs, "/vm-bad-desc/bad.vmdk", true).unwrap();
+    assert_eq!(src.segments[0].path, "/vm-bad-desc/bad-flat.vmdk");
+    assert_eq!(src.size, BS);
+    assert!(
+        src.notes[0].contains("not a VMDK descriptor"),
+        "{:?}",
+        src.notes
+    );
+
+    // The resolved disk extracts with the flat file's data.
+    let src = DiskSource::open(&fs, "/vm-renamed/renamed.vmdk", true).unwrap();
+    let out = dir.path().join("renamed.raw");
+    export(&fs, &src, &out, &opts(Format::Raw, 16)).unwrap();
+    let exp = &std.files["/vm-renamed/renamed-flat.vmdk"];
+    assert!(std::fs::read(&out).unwrap() == exp.bytes(0, exp.size as usize));
+
+    // A folder with several disks names them instead of guessing.
+    let err = DiskSource::open(&fs, "/vm-two", true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("/vm-two/disk2.vmdk") && err.contains("/vm-two/padded.vmdk"),
+        "{err}"
+    );
+    assert_eq!(
+        vmfs6::export::disks_in(&fs, "/vm-two").unwrap(),
+        ["/vm-two/disk2.vmdk", "/vm-two/padded.vmdk"]
+    );
 }

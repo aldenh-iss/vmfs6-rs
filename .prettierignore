@@ -1,0 +1,4 @@
+# Build output and generated files
+target/
+dist/
+Cargo.lock

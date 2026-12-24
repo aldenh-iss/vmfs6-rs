@@ -46,6 +46,10 @@ pub struct DiskSource {
     pub size: u64,
     /// Set when the input was a descriptor that was followed.
     pub descriptor: Option<String>,
+    /// How the input was resolved when it took a guess: a directory turned
+    /// into its disk, or an extent the descriptor names that does not exist
+    /// under that exact name. Show these to the user.
+    pub notes: Vec<String>,
 }
 
 impl DiskSource {
@@ -105,13 +109,150 @@ fn join_vmfs(dir: &str, name: &str) -> String {
     }
 }
 
+fn parent_dir(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit_once('/')
+        .map_or("/", |(d, _)| if d.is_empty() { "/" } else { d })
+}
+
+fn file_name(path: &str) -> &str {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+}
+
+/// Descriptors are small; anything bigger is data.
+const DESCRIPTOR_MAX: u64 = 64 * 1024;
+
+/// Read `inode` and parse it as a VMDK descriptor, or `None` if it is not
+/// one. Trailing NUL padding (left by some copy tools) is ignored.
+fn read_descriptor(fs: &Filesystem, inode: &Inode) -> Result<Option<vmdk::Descriptor>> {
+    if inode.file_type != FileType::File || inode.size > DESCRIPTOR_MAX {
+        return Ok(None);
+    }
+    let mut text = fs.read_all(inode, DESCRIPTOR_MAX)?;
+    while text.last() == Some(&0) {
+        text.pop();
+    }
+    if !vmdk::is_descriptor(&text) {
+        return Ok(None);
+    }
+    vmdk::parse(&String::from_utf8_lossy(&text)).map(Some)
+}
+
+/// Find the file an extent line names. ESXi writes the exact name, but
+/// descriptors of copied or renamed VMs often name a file that is not
+/// there. Fallbacks, in order: the same name in another letter case;
+/// `<descriptor name>-flat.vmdk`; the only `*-flat.vmdk` in the folder
+/// whose size matches the extent. Each fallback adds a note.
+fn resolve_extent(
+    fs: &Filesystem,
+    desc_path: &str,
+    name: &str,
+    len: u64,
+    single_extent: bool,
+    notes: &mut Vec<String>,
+) -> Result<(String, Inode)> {
+    let dir = parent_dir(desc_path);
+    let wanted = join_vmfs(dir, name);
+    let not_found = match fs.lookup(&wanted, true) {
+        Ok(inode) => return Ok((wanted, inode)),
+        Err(e @ Error::NotFound(_)) => e,
+        Err(e) => return Err(e),
+    };
+    // A name with folders in it points elsewhere on purpose: no guessing.
+    if name.contains('/') {
+        return Err(not_found);
+    }
+    let Ok(dir_inode) = fs.lookup(dir, true) else {
+        return Err(not_found);
+    };
+    let entries = fs.read_dir(&dir_inode)?;
+    let mut found = |cand: &str, why: &str| -> Result<Option<(String, Inode)>> {
+        let Some(e) = entries.iter().find(|e| e.name == cand) else {
+            return Ok(None);
+        };
+        let inode = fs.inode(e.block_id)?;
+        if inode.file_type != FileType::File {
+            return Ok(None);
+        }
+        notes.push(format!(
+            "{desc_path} names extent \"{name}\", which does not exist; using {} ({why})",
+            join_vmfs(dir, cand)
+        ));
+        Ok(Some((join_vmfs(dir, cand), inode)))
+    };
+
+    if let Some(e) = entries
+        .iter()
+        .find(|e| e.name != name && e.name.eq_ignore_ascii_case(name))
+        && let Some(hit) = found(&e.name.clone(), "same name, different case")?
+    {
+        return Ok(hit);
+    }
+    if single_extent {
+        let stem = file_name(desc_path);
+        let stem = stem.strip_suffix(".vmdk").unwrap_or(stem);
+        if let Some(hit) = found(&format!("{stem}-flat.vmdk"), "flat file of this descriptor")? {
+            return Ok(hit);
+        }
+        let flats: Vec<String> = entries
+            .iter()
+            .filter(|e| e.name.ends_with("-flat.vmdk"))
+            .map(|e| e.name.clone())
+            .collect();
+        let mut sized = Vec::new();
+        for f in &flats {
+            if let Ok(i) = fs.lookup(&join_vmfs(dir, f), true)
+                && i.size == len
+            {
+                sized.push(f.clone());
+            }
+        }
+        if let [only] = sized.as_slice()
+            && let Some(hit) = found(only, "the only flat file in the folder with the right size")?
+        {
+            return Ok(hit);
+        }
+        if !flats.is_empty() {
+            return Err(Error::NotFound(format!(
+                "{wanted} (named by {desc_path}); flat files in {dir}: {}",
+                flats.join(", ")
+            )));
+        }
+    }
+    Err(not_found)
+}
+
 impl DiskSource {
     /// Open `path` for export. A VMDK text descriptor is followed to its
-    /// flat extent(s) unless `follow_descriptor` is false.
+    /// flat extent(s) unless `follow_descriptor` is false. A directory is
+    /// accepted if it holds exactly one disk (a VM folder with one disk).
     pub fn open(fs: &Filesystem, path: &str, follow_descriptor: bool) -> Result<Self> {
         let inode = fs.lookup(path, true)?;
         match inode.file_type {
-            FileType::Directory => return Err(Error::Invalid(format!("{path} is a directory"))),
+            FileType::Directory => {
+                if !follow_descriptor {
+                    return Err(Error::Invalid(format!("{path} is a directory")));
+                }
+                let disks = disks_in(fs, path)?;
+                return match disks.as_slice() {
+                    [one] => {
+                        let mut src = DiskSource::open(fs, one, true)?;
+                        src.notes
+                            .insert(0, format!("{path} is a folder; extracting its disk {one}"));
+                        Ok(src)
+                    }
+                    [] => Err(Error::Invalid(format!(
+                        "{path} is a directory with no virtual disks"
+                    ))),
+                    many => Err(Error::Invalid(format!(
+                        "{path} is a directory with several disks; choose one: {}",
+                        many.join(", ")
+                    ))),
+                };
+            }
             FileType::Rdm => {
                 return Err(Error::Unsupported(format!(
                     "{path} is a raw device mapping; its data is on another LUN, not on this datastore"
@@ -128,20 +269,58 @@ impl DiskSource {
                 inode,
             }],
             descriptor: None,
+            notes: Vec::new(),
         };
-        if !follow_descriptor || inode.size > 64 * 1024 {
+        if !follow_descriptor {
             return Ok(whole(path, inode));
         }
-        let text = fs.read_all(&inode, 64 * 1024)?;
-        if !vmdk::is_descriptor(&text) {
+        let name = file_name(path);
+        let lower = name.to_ascii_lowercase();
+        let dir = parent_dir(path);
+        // A flat file given directly: go through its descriptor if there is
+        // one that uses it, so the disk gets the descriptor's size and checks.
+        if let Some(stem) = lower.strip_suffix("-flat.vmdk") {
+            let desc_name = format!("{}.vmdk", &name[..stem.len()]);
+            let desc_path = join_vmfs(dir, &desc_name);
+            if let Ok(di) = fs.lookup(&desc_path, true)
+                && let Ok(Some(d)) = read_descriptor(fs, &di)
+                && d.extents.len() == 1
+                && file_name(&d.extents[0].file).eq_ignore_ascii_case(name)
+                && let Ok(mut src) = DiskSource::open(fs, &desc_path, true)
+            {
+                src.notes.insert(
+                    0,
+                    format!("{path} is the data of {desc_path}; using that descriptor"),
+                );
+                return Ok(src);
+            }
             return Ok(whole(path, inode));
         }
-        let desc = vmdk::parse(&String::from_utf8_lossy(&text))?;
-        let dir = path
-            .rsplit_once('/')
-            .map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+        let desc = match read_descriptor(fs, &inode) {
+            Ok(Some(d)) => d,
+            Ok(None) | Err(Error::Invalid(_)) if lower.ends_with(".vmdk") => {
+                // Not a descriptor we can read, but its flat file is next to
+                // it: extract that rather than the small .vmdk itself.
+                let flat = join_vmfs(dir, &format!("{}-flat.vmdk", &name[..name.len() - 5]));
+                match fs.lookup(&flat, true) {
+                    Ok(fi) if fi.file_type == FileType::File => {
+                        let mut src = whole(&flat, fi);
+                        src.notes.push(format!(
+                            "{path} is not a VMDK descriptor this tool can read; \
+                             extracting {flat} next to it"
+                        ));
+                        return Ok(src);
+                    }
+                    _ => return Ok(whole(path, inode)),
+                }
+            }
+            Ok(None) => return Ok(whole(path, inode)),
+            Err(e) => return Err(e),
+        };
         let mut segments = Vec::new();
+        let mut notes = Vec::new();
         let mut size = 0u64;
+        let single = desc.extents.len() == 1;
         for e in &desc.extents {
             match &e.kind {
                 ExtentKind::Vmfs | ExtentKind::Flat => {}
@@ -159,12 +338,11 @@ impl DiskSource {
                     )));
                 }
             }
-            let epath = join_vmfs(dir, &e.file);
-            let einode = fs.lookup(&epath, true)?;
             let len = e
                 .sectors
                 .checked_mul(512)
                 .ok_or_else(|| Error::Invalid("extent too large".into()))?;
+            let (epath, einode) = resolve_extent(fs, path, &e.file, len, single, &mut notes)?;
             segments.push(Segment {
                 path: epath,
                 inode: einode,
@@ -177,8 +355,52 @@ impl DiskSource {
             segments,
             size,
             descriptor: Some(path.to_owned()),
+            notes,
         })
     }
+}
+
+/// The virtual disks in a VM folder: VMDK descriptors that are not
+/// snapshot deltas, sorted by name. Flat files whose descriptor is missing
+/// are listed too, since they can be extracted on their own.
+pub fn disks_in(fs: &Filesystem, dir: &str) -> Result<Vec<String>> {
+    let dir_inode = fs.lookup(dir, true)?;
+    let mut descs = Vec::new();
+    let mut flats = Vec::new();
+    for e in fs.read_dir(&dir_inode)? {
+        if !e.name.ends_with(".vmdk") {
+            continue;
+        }
+        let p = join_vmfs(dir, &e.name);
+        let Ok(inode) = fs.inode(e.block_id) else {
+            continue;
+        };
+        if e.name.ends_with("-flat.vmdk") {
+            flats.push((e.name.clone(), p));
+            continue;
+        }
+        if let Ok(Some(d)) = read_descriptor(fs, &inode)
+            && d.extents
+                .iter()
+                .all(|x| matches!(x.kind, ExtentKind::Vmfs | ExtentKind::Flat))
+        {
+            descs.push((d, p));
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (d, p) in &descs {
+        out.push(p.clone());
+        // Flat files this descriptor uses are covered by it.
+        for x in &d.extents {
+            let used = file_name(&x.file);
+            flats.retain(|(n, _)| !n.eq_ignore_ascii_case(used));
+        }
+        let stem = file_name(p).strip_suffix(".vmdk").unwrap_or("");
+        flats.retain(|(n, _)| *n != format!("{stem}-flat.vmdk"));
+    }
+    out.extend(flats.into_iter().map(|(_, p)| p));
+    out.sort();
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

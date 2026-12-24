@@ -447,17 +447,27 @@ pub fn qemu_script(
     let name = cfg.safe_name();
     s += "set -e\nDIR=$(cd \"$(dirname \"$0\")\" && pwd)\n";
     if cfg.efi {
+        // UEFI firmware paths differ by distribution (Debian/Ubuntu, Arch,
+        // Fedora); OVMF_CODE and OVMF_VARS override the search.
+        s += "if [ -z \"$OVMF_CODE\" ]; then\n\
+              \x20 for d in /usr/share/OVMF:OVMF_CODE_4M.fd:OVMF_VARS_4M.fd \\\n\
+              \x20          /usr/share/edk2/x64:OVMF_CODE.4m.fd:OVMF_VARS.4m.fd \\\n\
+              \x20          /usr/share/edk2/ovmf:OVMF_CODE.fd:OVMF_VARS.fd \\\n\
+              \x20          /usr/share/OVMF:OVMF_CODE.fd:OVMF_VARS.fd; do\n\
+              \x20   p=${d%%:*}; r=${d#*:}\n\
+              \x20   if [ -f \"$p/${r%%:*}\" ]; then OVMF_CODE=$p/${r%%:*}; OVMF_VARS=$p/${r#*:}; break; fi\n\
+              \x20 done\n\
+              fi\n\
+              [ -n \"$OVMF_CODE\" ] || { echo \"UEFI firmware (OVMF) not found: install ovmf/edk2-ovmf or set OVMF_CODE and OVMF_VARS\" >&2; exit 1; }\n";
         let _ = writeln!(
             s,
-            "OVMF_CODE=${{OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}}\n\
-             OVMF_VARS=${{OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}}\n\
-             VARS=\"$DIR/{name}_VARS.fd\"\n\
-             [ -f \"$VARS\" ] || cp \"$OVMF_VARS\" \"$VARS\""
+            "VARS=\"$DIR/{name}_VARS.fd\"\n[ -f \"$VARS\" ] || cp \"$OVMF_VARS\" \"$VARS\""
         );
     }
     s += "\n# Networking: user-mode (NAT) by default; BRIDGE=br0 ./this-script for a bridge.\n";
-    s += "set --\n";
-    for n in &cfg.nics {
+    s += "# Arguments given to this script are passed on to QEMU.\n";
+    // Prepended in reverse so the cards keep their order before "$@".
+    for n in cfg.nics.iter().rev() {
         let mac = n
             .mac
             .as_deref()
@@ -466,12 +476,12 @@ pub fn qemu_script(
         let model = nic_model(&n.model);
         let _ = writeln!(
             s,
-            "if [ -n \"$BRIDGE\" ]; then set -- \"$@\" -nic bridge,br=\"$BRIDGE\",model={model}{mac}; \
-             else set -- \"$@\" -nic user,model={model}{mac}; fi"
+            "if [ -n \"$BRIDGE\" ]; then set -- -nic bridge,br=\"$BRIDGE\",model={model}{mac} \"$@\"; \
+             else set -- -nic user,model={model}{mac} \"$@\"; fi"
         );
     }
     if cfg.nics.is_empty() {
-        s += "set -- -nic none\n";
+        s += "set -- -nic none \"$@\"\n";
     }
     s += "\nexec qemu-system-x86_64 \\\n";
     let _ = writeln!(s, "  -name {} \\", sh_quote(&cfg.name));
