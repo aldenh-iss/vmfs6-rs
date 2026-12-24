@@ -20,6 +20,7 @@ pub mod inode;
 pub mod mount;
 pub mod qcow2;
 pub mod vmdk;
+pub mod vmx;
 
 pub use bytes::format_uuid;
 pub use error::{Error, Result};
